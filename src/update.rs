@@ -55,22 +55,23 @@ pub async fn update(mods: &Vec<Mod>, mods_dir: &PathBuf, force: bool) -> Result<
     while let Some(res) = set.join_next().await {
         let (mod_, result) = res?;
         let name = mod_.manifest.name.unwrap_or(mod_.path.strip_prefix(mods_dir)?.display().to_string());
+        let source = mod_.manifest.update_keys.preferred().map_or(String::new(), |source| format!("[{}] ", source.source.to_lowercase()));
         match result {
             UpdateResult::Success { new_version } => {
                 updated += 1;
                 if let Some(old_version) = mod_.manifest.version {
-                    println!("{name}: {old_version} -> {new_version}");
+                    println!("{source}{name}: {old_version} -> {new_version}");
                 } else {
-                    println!("{name}: {new_version}");
+                    println!("{source}{name}: {new_version}");
                 }
             }
             UpdateResult::AlreadyUpToDate => {
                 skipped += 1;
-                eprintln!("{name}: Already up to date");
+                eprintln!("{source}{name}: Already up to date");
             }
             UpdateResult::Failure(message) => {
                 failed += 1;
-                eprintln!("{name}: {message}");
+                eprintln!("{source}{name}: {message}");
             }
         }
     }
