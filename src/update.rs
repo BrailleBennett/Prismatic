@@ -25,18 +25,26 @@ pub async fn update(mods: &Vec<Mod>, mods_dir: &PathBuf, force: bool) -> Result<
     let mut updated = 0;
     let mut failed = 0;
     let mut skipped = 0;
-    let mut set: JoinSet<Result<(Mod, UpdateResult)>> = JoinSet::new();
-    for mod_ in mods {
+    let mut set: JoinSet<(Mod, UpdateResult)> = JoinSet::new();
+    for mod_ in mods.iter().cloned() {
         let name = mod_.manifest.name.clone().unwrap_or(mod_.path.strip_prefix(mods_dir)?.display().to_string());
-        if let Some(source) = mod_.manifest.update_keys.preferred() {
+        if let Some(source) = mod_.manifest.update_keys.preferred().cloned() {
             if source.subkey.is_some() {
                 failed += 1;
                 eprintln!("{name}: Subkeys are not yet supported");
                 continue;
             }
             match &*source.source.to_lowercase() {
-                #[cfg(feature = "github")] "github" => {set.spawn(github(mod_.clone(), source.clone(), force));}
-                #[cfg(feature = "nexus")] "nexus" => {set.spawn(nexus(mod_.clone(), source.clone(), force));}
+                #[cfg(feature = "github")] "github" => {
+                    set.spawn(async move {
+                        (mod_.clone(), github(mod_, source, force).await.into())
+                    });
+                }
+                #[cfg(feature = "nexus")] "nexus" => {
+                    set.spawn(async move {
+                        (mod_.clone(), nexus(mod_, source, force).await.into())
+                    });
+                }
                 _ => unreachable!()
             }
         } else {
@@ -45,7 +53,7 @@ pub async fn update(mods: &Vec<Mod>, mods_dir: &PathBuf, force: bool) -> Result<
         }
     }
     while let Some(res) = set.join_next().await {
-        let (mod_, result) = res??;
+        let (mod_, result) = res?;
         let name = mod_.manifest.name.unwrap_or(mod_.path.strip_prefix(mods_dir)?.display().to_string());
         match result {
             UpdateResult::Success { new_version } => {
@@ -82,6 +90,15 @@ enum UpdateResult {
     Failure(String),
 }
 
+impl From<Result<UpdateResult>> for UpdateResult {
+    fn from(value: Result<Self>) -> Self {
+        match value {
+            Ok(inner) => inner,
+            Err(error) => Self::Failure(format!("Error: {error}")),
+        }
+    }
+}
+
 async fn check_for_updates(mod_: &Mod) -> Result<bool> {
     let Some(key) = mod_.manifest.update_keys.preferred() else {bail!("No preferred update key")};
     Ok(reqwest_client().await
@@ -108,9 +125,9 @@ async fn check_for_updates(mod_: &Mod) -> Result<bool> {
 }
 
 #[cfg(feature = "github")]
-async fn github(mod_: Mod, update_key: UpdateKey, force: bool) -> Result<(Mod, UpdateResult)> {
+async fn github(mod_: Mod, update_key: UpdateKey, force: bool) -> Result<UpdateResult> {
     if !force && !check_for_updates(&mod_).await? {
-        return Ok((mod_, UpdateResult::AlreadyUpToDate));
+        return Ok(UpdateResult::AlreadyUpToDate);
     }
     let (owner, repo) = update_key.id.split_once('/').ok_or(anyhow!("Invalid GitHub repo"))?;
     let release = octocrab::instance()
@@ -119,16 +136,16 @@ async fn github(mod_: Mod, update_key: UpdateKey, force: bool) -> Result<(Mod, U
         .get_latest().await?;
     let version = release.tag_name.trim_start_matches(['v', 'V']);
     if !force && mod_.manifest.version == Some(version.into()) {
-        return Ok((mod_, UpdateResult::AlreadyUpToDate));
+        return Ok(UpdateResult::AlreadyUpToDate);
     }
     let assets: Vec<_> = release.assets.iter()
         .filter(|asset| asset.name.to_lowercase().ends_with(".zip"))
         .collect();
     if assets.is_empty() {
-        return Ok((mod_, UpdateResult::Failure("No valid release assets found".into())));
+        return Ok(UpdateResult::Failure("No valid release assets found".into()));
     }
     if assets.len() > 1 {
-        return Ok((mod_, UpdateResult::Failure(format!("Multiple valid assets found: {assets:?}"))));
+        return Ok(UpdateResult::Failure(format!("Multiple valid assets found: {assets:?}")));
     }
     let asset = reqwest_client().await
         .get(assets[0].browser_download_url.clone())
@@ -136,13 +153,13 @@ async fn github(mod_: Mod, update_key: UpdateKey, force: bool) -> Result<(Mod, U
         .error_for_status()?
         .bytes().await?;
     install(&mod_, asset).await?;
-    Ok((mod_, UpdateResult::Success {new_version: version.into()}))
+    Ok(UpdateResult::Success {new_version: version.into()})
 }
 
 #[cfg(feature = "nexus")]
-async fn nexus(mod_: Mod, update_key: UpdateKey, force: bool) -> Result<(Mod, UpdateResult)> {
+async fn nexus(mod_: Mod, update_key: UpdateKey, force: bool) -> Result<UpdateResult> {
     if !force && !check_for_updates(&mod_).await? {
-        return Ok((mod_, UpdateResult::AlreadyUpToDate));
+        return Ok(UpdateResult::AlreadyUpToDate);
     }
     let file_id;
     {
@@ -189,7 +206,7 @@ async fn nexus(mod_: Mod, update_key: UpdateKey, force: bool) -> Result<(Mod, Up
         .error_for_status()?
         .bytes().await?;
     install(&mod_, file).await?;
-    Ok((mod_, UpdateResult::Success {new_version: "latest".into()}))  // TODO: Determine actual new version
+    Ok(UpdateResult::Success {new_version: "latest".into()})  // TODO: Determine actual new version
 }
 
 async fn install(mod_: &Mod, archive: Bytes) -> Result<()> {
