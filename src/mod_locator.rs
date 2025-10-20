@@ -69,11 +69,12 @@ pub async fn locate_mods(dir: &Path) -> anyhow::Result<Vec<Mod>> {
         if !subdir.file_type()?.is_dir() || subdir.file_name().to_str().ok_or(anyhow!("Invalid directory name"))?.starts_with('.') {
             continue
         }
-        let manifest = subdir.path().join("manifest.json");
-        if manifest.is_file() {
+        let manifest_file = subdir.path().join("manifest.json");
+        if manifest_file.is_file() {
+            let Ok(manifest) = serde_json::from_reader(StripComments::new(fs::read_to_string(manifest_file).await?.trim_start_matches('\u{feff}').as_bytes())) else {continue};
             mods.push(Mod {
                 path: subdir.path(),
-                manifest: serde_json::from_reader(StripComments::new(fs::read_to_string(manifest).await?.trim_start_matches('\u{feff}').as_bytes()))?,
+                manifest,
             });
         } else {
             mods.extend(locate_mods(&subdir.path()).await?);

@@ -162,7 +162,7 @@ async fn nexus(mod_: Mod, update_key: UpdateKey, force: bool) -> Result<(Mod, Up
     }
     let auth = NEXUS_AUTH.get_or_try_init(|| async {
         Result::<_, anyhow::Error>::Ok(
-            rookie::load(Some(vec! ["nexusmods.com"])).unwrap().iter()
+            rookie::load(Some(vec! ["nexusmods.com".to_string()])).unwrap().iter()
                 .find(|cookie| cookie.name == "nexusmods_session")
                 .ok_or(anyhow!("Could not find Nexus cookie. Please sign in to Nexus in any web browser and try again."))?
                 .value.clone()
