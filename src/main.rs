@@ -11,7 +11,6 @@ mod nxm;
 mod smapi;
 mod update;
 
-use std::env::home_dir;
 use std::io::IsTerminal;
 use std::path::PathBuf;
 use clap::{Parser, Subcommand};
@@ -27,10 +26,9 @@ use crate::update::{reqwest_client, update, UpdateOptions};
 #[command(author, version, about)]
 #[allow(clippy::doc_markdown)]
 struct Args {
-    /// Directory that contains mods
-    /// 
-    /// Defaults to ~/.steam/steam/steamapps/common/Stardew Valley/Mods on Unix based systems
-    /// and C:\Program Files (x86)\Steam\steamapps\common\Stardew Valley\Mods on Windows
+    /// Directory that contains mods (overrides mods_dir in config file)
+    ///
+    /// Automatically detects Steam (including custom Steam libraries), GOG, and Xbox Game Pass installs
     #[clap(long, short = 'd')]
     mods_dir: Option<PathBuf>,
     /// Path to config file (JSON)
@@ -123,18 +121,11 @@ async fn main_inner() -> Result<()> {
         run_setup_wizard(&mut config, config_path.as_deref()).await?;
     }
 
-    let mods_dir = match args.mods_dir {
-        Some(dir) => dir,
-        None if cfg!(unix) => home_dir()
-            .ok_or_else(|| anyhow!("Could not determine home directory, please specify with -d <dir>"))?
-            .join(".steam/steam/steamapps/common/Stardew Valley/Mods"),
-        None if cfg!(windows) => {
-            PathBuf::from(r"C:\Program Files (x86)\Steam\steamapps\common\Stardew Valley\Mods")
-        }
-        None => bail!("Could not determine mods directory, please specify with -d <dir>"),
-    };
+    let mods_dir = config
+        .resolve_mods_dir(args.mods_dir)
+        .ok_or_else(|| anyhow!("Could not determine mods directory, please specify with -d <dir> or mods_dir in config"))?;
     if !mods_dir.is_dir() {
-        bail!("Invalid mods directory");
+        bail!("Invalid mods directory: {}", mods_dir.display());
     }
     let mods = locate_mods(&mods_dir).await?;
     let smapi_version = detect_smapi_version(&mods).await;
