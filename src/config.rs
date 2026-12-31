@@ -269,10 +269,64 @@ pub fn detect_default_mods_dir() -> Option<PathBuf> {
     candidates.into_iter().next()
 }
 
-pub fn parse_config(contents: &str) -> Result<Config> {
+#[cfg(test)]
+fn parse_config(contents: &str) -> Result<Config> {
     let stripped = contents.trim_start_matches('\u{feff}');
     serde_json::from_reader(StripComments::new(stripped.as_bytes()))
         .map_err(|err| anyhow!("Failed to parse config file: {err}"))
+}
+
+fn has_missing_fields(raw: &serde_json::Value, canonical: &serde_json::Value) -> bool {
+    match (raw, canonical) {
+        (serde_json::Value::Object(raw_map), serde_json::Value::Object(canon_map)) => {
+            canon_map.iter().any(|(key, canon_val)| {
+                let Some(raw_val) = raw_map.get(key) else {
+                    return true;
+                };
+                if raw_val.is_null() && !canon_val.is_null() {
+                    return true;
+                }
+                has_missing_fields(raw_val, canon_val)
+            })
+        }
+        _ => false,
+    }
+}
+
+fn parse_config_with_backfill_check(
+    contents: &str,
+    detected_mods_dir: Option<PathBuf>,
+) -> Result<(Config, bool)> {
+    let stripped = contents.trim_start_matches('\u{feff}');
+    let raw_value: serde_json::Value =
+        serde_json::from_reader(StripComments::new(stripped.as_bytes()))
+            .map_err(|err| anyhow!("Failed to parse config file: {err}"))?;
+    let mut config: Config = serde_json::from_value(raw_value.clone())
+        .map_err(|err| anyhow!("Failed to parse config file: {err}"))?;
+    if config
+        .mods_dir
+        .as_ref()
+        .is_none_or(|p| p.as_os_str().is_empty())
+    {
+        config.mods_dir = detected_mods_dir;
+    }
+    let canonical = serde_json::to_value(&config)?;
+    let needs_backfill = has_missing_fields(&raw_value, &canonical);
+    Ok((config, needs_backfill))
+}
+
+async fn load_and_backfill_file(path: &Path) -> Result<Config> {
+    let contents = fs::read_to_string(path)
+        .await
+        .with_context(|| format!("Failed to read config file {}", path.display()))?;
+    let (config, needs_backfill) =
+        parse_config_with_backfill_check(&contents, detect_default_mods_dir())?;
+    if needs_backfill {
+        if let Err(err) = save_config(path, &config).await {
+            eprintln!("Warning: could not backfill config file {}: {err}", path.display());
+        }
+    }
+    Ok(config)
 }
 
 pub async fn load_config(
@@ -290,19 +344,13 @@ pub async fn load_config(
             }
             bail!("Config file not found: {}", path.display());
         }
-        let contents = fs::read_to_string(path)
-            .await
-            .with_context(|| format!("Failed to read config file {}", path.display()))?;
-        return Ok((parse_config(&contents)?, Some(path.to_path_buf())));
+        return Ok((load_and_backfill_file(path).await?, Some(path.to_path_buf())));
     }
 
     let default_path = default_config_path();
     if let Some(path) = default_path.as_deref() {
         if path.is_file() {
-            let contents = fs::read_to_string(path)
-                .await
-                .with_context(|| format!("Failed to read config file {}", path.display()))?;
-            return Ok((parse_config(&contents)?, Some(path.to_path_buf())));
+            return Ok((load_and_backfill_file(path).await?, Some(path.to_path_buf())));
         }
     }
 
@@ -805,5 +853,45 @@ mod tests {
         assert_eq!(config.nexus.api_key.as_deref(), Some("real-key"));
         let output = String::from_utf8(writer).expect("output should be utf-8");
         assert!(output.contains("Invalid input."));
+    }
+
+    #[test]
+    fn detects_when_config_needs_backfill() {
+        let detected = Some(PathBuf::from(r"C:\Stardew\Mods"));
+        let incomplete = r#"{ "nexus": { "api_key": "abc" } }"#;
+        let (config, needs_backfill) =
+            parse_config_with_backfill_check(incomplete, detected.clone())
+                .expect("incomplete config should parse");
+        assert!(needs_backfill);
+        assert_eq!(config.mods_dir, detected);
+        assert!(config.github.enabled);
+        assert!(config.nexus.enabled);
+        assert_eq!(config.progress, ProgressStyle::Inline);
+
+        let complete = r#"{
+            // complete config
+            "is_first_run": false,
+            "mods_dir": "C:\\Stardew\\Mods",
+            "progress": "inline",
+            "github": { "enabled": true },
+            "nexus": { "enabled": true, "api_key": "abc" }
+        }"#;
+        let (_, needs_backfill_complete) =
+            parse_config_with_backfill_check(complete, detected.clone())
+                .expect("complete config should parse");
+        assert!(!needs_backfill_complete);
+
+        let null_mods_dir = r#"{
+            "is_first_run": false,
+            "mods_dir": null,
+            "progress": "inline",
+            "github": { "enabled": true },
+            "nexus": { "enabled": true, "api_key": null }
+        }"#;
+        let (filled, needs_backfill_null) =
+            parse_config_with_backfill_check(null_mods_dir, detected.clone())
+                .expect("null mods_dir config should parse");
+        assert!(needs_backfill_null);
+        assert_eq!(filled.mods_dir, detected);
     }
 }
